@@ -15,6 +15,21 @@ _addon.commands = {'procit', 'pi'}
              //pi reset              forget hints and tries for this monster
              //pi auto               open and close by itself: on / off
              //pi show | hide | status | pos <x> <y>
+
+  How it works:
+     time change   polls detect() for the current content and records when a monster was claimed
+     action        remembers each player's last action and which triggers have been tried
+     incoming text reads weakness hints and proc messages; the last action tells which trigger did it
+     UI.draw       rebuilds the whole window from that state
+
+  Design notes:
+     - Proc messages do not name the trigger, so they are matched to that player's last action.
+     - Trigger names must match the spelling in Windower's resources, because every lookup is by name.
+     - Claim time is sampled about every 2.4 seconds, so it can be one or two Vana'diel minutes late.
+     - Chat patterns are for the English client.
+
+  Data sources: community wiki tables for the triggers; Dynamis monster names from DynamisHelper
+  by Krizz (see THIRD-PARTY-NOTICES.txt).
 ]]
 
 require('tables')
@@ -28,24 +43,39 @@ local settings = config.load({win = {x = 420, y = 160}, tab = 'abyssea', auto = 
 -------------------------------------------------------------------------------
 -- where the content is
 -------------------------------------------------------------------------------
+-- Zone id -> short name. Ids are from Windower's res/zones.lua.
 local ABY_ZONE = {[15] = 'Konschtat', [45] = 'Tahrongi', [132] = 'La Theine', [215] = 'Attohwa', [216] = 'Misareaux', [217] = 'Vunkerl',
     [218] = 'Altepa', [253] = 'Uleguerand', [254] = 'Grauberg', [255] = 'Empyreal Paradox'}
 local DYN_ZONE = {[39] = 'Valkurm', [40] = 'Buburimu', [41] = 'Qufim', [42] = 'Tavnazia', [134] = 'Beaucedine', [135] = 'Xarcabard',
     [185] = "San d'Oria", [186] = 'Bastok', [187] = 'Windurst', [188] = 'Jeuno',
     [294] = "San d'Oria [D]", [295] = 'Bastok [D]', [296] = 'Windurst [D]', [297] = 'Jeuno [D]'}
-local VOIDWATCHER = 475         -- status id
+local DIVERGENCE_FIRST_ZONE = 294       -- this id and up in DYN_ZONE are Dynamis - Divergence
+local VOIDWATCHER = 475                 -- status id, active during a Voidwatch fight
+local VW_FIGHT_SECONDS = 1800           -- the game allows 30 minutes for a Voidwatch fight
+
+-- Values the game uses in its own data
+local SPAWN_MONSTER = 16                -- mob.spawn_type of a monster
+local JOB_BLU = 16                      -- job id of Blue Mage
+local MSG_USES_ABILITY = 110            -- action message "uses <job ability>"
+local PARAM_INTERRUPTED = 28787         -- action param when a move or spell is interrupted
+local LAST_PLAYER_CHAT_MODE = 15        -- chat modes 1-15 are lines typed by players
 
 -------------------------------------------------------------------------------
 -- proc tables. Names are spelled like the game's own data so they can be matched to what you can use.
 -------------------------------------------------------------------------------
+-- Index = day number + 1, because info.day counts from 0 (Firesday).
 local ELEMENTS = {'fire', 'earth', 'water', 'wind', 'ice', 'lightning', 'light', 'darkness'}       -- same order as the days
 local DAYS = {[0] = 'Firesday', 'Earthsday', 'Watersday', 'Windsday', 'Iceday', 'Lightningday', 'Lightsday', 'Darksday'}
 
+--- Split a comma separated string into a trimmed array.
+-- @param s string
+-- @return table
 local function split(s)
     local t = {}
     for w in s:gmatch('[^,]+') do t[#t + 1] = (w:gsub('^%s+', ''):gsub('%s+$', '')) end
     return t
 end
+--- Split the second field of every {name, 'a, b, c'} row in place.
 local function lists(t) for _, e in ipairs(t) do e[2] = split(e[2]) end return t end
 
 -- Abyssea yellow: one list for each day
@@ -70,8 +100,9 @@ local BLUE_WS = {
         {'club', 'Skullbreaker, True Strike, Judgment, Hexa Strike, Black Halo'},
         {'staff', 'Heavy Swing, Shell Crusher, Full Swing, Spirit Taker, Retribution'}},
 }
-local BLUE_KINDS = {{'piercing', 360, 840}, {'slashing', 840, 1320}, {'blunt', 1320, 360}}      -- minutes of the Vana'diel day
--- Abyssea red: {element, weapon skills, weapon of each}
+-- {damage type, start, end} in minutes since Vana'diel midnight. Blunt wraps past midnight, so its start is larger than its end.
+local BLUE_KINDS = {{'piercing', 360, 840}, {'slashing', 840, 1320}, {'blunt', 1320, 360}}
+-- Abyssea red: {element, weapon skill, weapon}. The time of day does not matter for these.
 local RED_WS = {
     {'fire', 'Red Lotus Blade', 'Sword'}, {'earth', 'Earth Crusher', 'Staff'}, {'wind', 'Cyclone', 'Dagger'}, {'wind', 'Tachi: Jinpu', 'G.Katana'},
     {'ice', 'Freezebite', 'G.Sword'}, {'lightning', 'Raiden Thrust', 'Polearm'}, {'light', 'Seraph Blade', 'Sword'}, {'light', 'Tachi: Koki', 'G.Katana'},
@@ -105,6 +136,7 @@ local VW_JA = lists{
 }
 local VW_PACT = {fire = 'Fire IV (Ifrit)', ice = 'Blizzard IV (Shiva)', wind = 'Aero IV (Garuda)', earth = 'Stone IV (Titan)', lightning = 'Thunder IV (Ramuh)',
     water = 'Water IV (Leviathan)', light = 'Holy Mist (Carbuncle)', darkness = 'Night Terror (Diabolos), Lunar Bay (Fenrir)'}
+-- {key as written in hints, short label}; also sets the display order.
 local MAGIC = {{'black magic', 'Black'}, {'white magic', 'White'}, {'ninjutsu', 'Ninjutsu'}, {'bard songs', 'Song'}, {'blue magic', 'Blue'}}
 local VW_MAGIC = {
     fire = {['black magic'] = 'Pyrohelix, Fire II, Fire III, Fire IV, Firaga, Firaga II, Firaga III, Firaja, Flare, Burn', ['white magic'] = 'Addle',
@@ -127,6 +159,7 @@ local VW_MAGIC = {
         ninjutsu = 'Kurayami: Ichi, Kurayami: Ni, Yurin: Ichi', ['bard songs'] = 'Light Threnody', ['blue magic'] = 'Death Ray, Eyes On Me, Sandspray'},
 }
 for _, e in pairs(VW_MAGIC) do for k, v in pairs(e) do e[k] = split(v) end end
+-- {key item id, what its hints cover}.
 local PERIAPTS = {{1777, 'guidance (WS, abilities)'}, {1778, 'percipience (element)'}, {1855, 'clarity (magic type)'}, {1854, 'sapience (avatars)'}}
 
 -- old Dynamis
@@ -137,6 +170,7 @@ local NIGHT = {     -- coin, monsters, proc type 0:00-8:00 / 8:00-16:00 / 16:00-
     {'Bynes',  {'ja', 'ws', 'ma'}, split('Crawler, Raven, Uragnite, Fly, Flytrap, Funguar, Gaylas, Kraken, Roc, Bugard, Hornet')},
     {'Bronze', {'ma', 'ja', 'ws'}, split('Bunny, Eft, Mandragora, Hippogryph, Sabotender, Sheep, Snoll, Stirge, Weapon, Cluster, Makara')},
 }
+-- Key items for the five time extensions.
 local GRANULES = {1545, 1546, 1547, 1548, 1549}
 local DMOB = {}         -- lower case name -> type
 do
@@ -146,15 +180,19 @@ do
     end
     DMOB['nightmare taurus'] = 'any'
 end
+-- Nightmare monsters: lower case name -> proc type for each third of the day.
 local NMOB = {}
 for _, g in ipairs(NIGHT) do for _, n in ipairs(g[3]) do NMOB['nightmare ' .. n:lower()] = g[2] end end
 
--- what kind of thing each name is
+-- Reverse lookups, built once at load so event handlers do not search the tables above:
+-- weapon skill -> weapon, job ability -> job, spell -> {element, magic type}.
 local WS_WEAPON, JA_JOB, SPELL_INFO = {}, {}, {}
 for _, e in ipairs(VW_WS) do for _, n in ipairs(e[2]) do WS_WEAPON[n] = e[1] end end
 for _, e in ipairs(VW_JA) do for _, n in ipairs(e[2]) do JA_JOB[n] = e[1] end end
 for el, e in pairs(VW_MAGIC) do for typ, l in pairs(e) do for _, n in ipairs(l) do SPELL_INFO[n] = {el, typ} end end end
-local COLOR_OF = {}     -- Abyssea: name -> blue / yellow / red
+-- Abyssea: kind .. name -> colour, for example COLOR_OF['wsCyclone'] = 'red'. The kind ('ws' or 'ma')
+-- keeps a weapon skill and a spell with the same name apart. Tried triggers use the same keys.
+local COLOR_OF = {}
 for _, k in pairs(BLUE_WS) do for _, e in ipairs(k) do for _, n in ipairs(e[2]) do COLOR_OF['ws' .. n] = 'blue' end end end
 for _, e in ipairs(RED_WS) do COLOR_OF['ws' .. e[2]] = 'red' end
 for _, l in pairs(YELLOW) do for _, n in ipairs(l) do COLOR_OF['ma' .. n] = 'yellow' end end
@@ -171,23 +209,31 @@ local MODE = nil                -- 'abyssea' / 'voidwatch' / 'dynamis' / nil
 local DIV = false               -- inside Dynamis - Divergence
 local ready = false
 local vw_until, vw_buff = 0, false
+-- Record fields: name, min and day (claim time), saw (seen unclaimed before the claim),
+-- hint, tried, done. hint and done are keyed by colour.
 local ABY, CUR = {}, nil        -- Abyssea: monster id -> record, id being fought
 local VW = {hints = {}, landed = {}, tried = {}}
 local DYN = {done = {}, count = 0}
 local LAST = {}                 -- player name -> their last action
 local BUSY = {}                 -- monster id -> until when it is casting / using a move
 local last_proc = {}
+-- Cache of usable actions, refreshed by refresh_can(). ma = spells, pj = {ability, is ready} that target enemies.
 local CAN = {at = -99, ws = {}, ja = {}, ma = {}, pj = {}}
 
+-- Forward declarations: used by handlers that come before their definitions.
 local render, render_soon, changed_mode
 local function chat(msg) windower.add_to_chat(207, '[ProcIt] ' .. msg) end
+--- Capitalise the first letter of every word, including after a hyphen.
 local function upper(s) return (s:gsub('^%l', string.upper):gsub('([ %-])(%l)', function(a, b) return a .. b:upper() end)) end
+--- Format minutes since midnight as H:MM.
 local function clock(m) m = math.floor(m) % 1440; return ('%d:%02d'):format(math.floor(m / 60), m % 60) end
 local function info() return windower.ffxi.get_info() or {} end
 
--- what you can do right now with this job, weapon and spell list
-local function refresh_can(force)
-    if not force and os.clock() - CAN.at < 5 then return end
+--- Rebuild the cache of what the player can use with the current job, weapon and spells.
+-- Limited to once every 5 seconds because it walks the spell and ability lists. A job change
+-- sets CAN.at back so the next draw refreshes at once.
+local function refresh_can()
+    if os.clock() - CAN.at < 5 then return end
     local p = windower.ffxi.get_player()
     if not p then return end
     CAN = {at = os.clock(), ws = {}, ja = {}, ma = {}, pj = {}}
@@ -214,7 +260,7 @@ local function refresh_can(force)
             if not set then
                 set = {}
                 local function add(d) for _, sid in pairs(type(d) == 'table' and d.spells or {}) do set[sid] = true end end
-                if p.main_job_id == 16 then add(windower.ffxi.get_mjob_data()) elseif p.sub_job_id == 16 then add(windower.ffxi.get_sjob_data()) end
+                if p.main_job_id == JOB_BLU then add(windower.ffxi.get_mjob_data()) elseif p.sub_job_id == JOB_BLU then add(windower.ffxi.get_sjob_data()) end
             end
             ok = set[id]
         end
@@ -222,26 +268,37 @@ local function refresh_can(force)
     end
 end
 
-local function kind_at(min)     -- Abyssea blue: which damage type for this time of day
+--- Abyssea blue: damage type for a time of day.
+-- @param min number minutes since midnight
+-- @return table a row of BLUE_KINDS
+local function kind_at(min)
     for _, k in ipairs(BLUE_KINDS) do
         if k[2] < k[3] and min >= k[2] and min < k[3] or k[2] > k[3] and (min >= k[2] or min < k[3]) then return k end
     end
 end
+--- Abyssea blue: damage type that a weapon belongs to.
+-- @param w string lower case weapon type, such as 'great axe'
+-- @return string|nil piercing, slashing or blunt
 local function kind_of_weapon(w)
     for name, l in pairs(BLUE_WS) do for _, e in ipairs(l) do if e[1] == w then return name end end end
 end
 
--- the monster you are looking at, or the one you are fighting
+--- The monster being targeted, else the current battle target.
+-- The spawn type check leaves out NPCs, pets and trusts.
+-- @return table|nil mob
 local function target()
     for _, k in ipairs({'t', 'bt'}) do
         local m = windower.ffxi.get_mob_by_target(k)
-        if m and m.is_npc and m.spawn_type == 16 and (m.hpp or 0) > 0 then return m end
+        if m and m.is_npc and m.spawn_type == SPAWN_MONSTER and (m.hpp or 0) > 0 then return m end
     end
 end
+--- Abyssea record of a monster id; accepts nil so callers can pass CUR as it is.
 local function aby_rec(id) return id and ABY[id] end
-local function track()          -- remember when each monster was claimed: that decides blue and yellow
+--- Keep the Abyssea records current: drop dead monsters and record new claims.
+-- The claim time and day decide which blue and yellow triggers are possible.
+local function track()
     local now = info()
-    for id, r in pairs(ABY) do
+    for id in pairs(ABY) do
         local m = windower.ffxi.get_mob_by_id(id)
         if m and (m.hpp or 0) == 0 then ABY[id] = nil; if CUR == id then CUR = nil end end
     end
@@ -253,7 +310,7 @@ local function track()          -- remember when each monster was claimed: that 
         end
         CUR = m.id
     else
-        last_proc.free = m.id   -- seen unclaimed, so the claim time will be exact
+        last_proc.free = m.id   -- watched before the claim, so its time will be right to within one poll
     end
 end
 
@@ -266,6 +323,11 @@ local IS_ELEMENT = {}
 for _, e in ipairs(ELEMENTS) do IS_ELEMENT[e] = e end
 IS_ELEMENT.thunder, IS_ELEMENT.dark = 'lightning', 'darkness'
 
+--- Turn a weakness message into a hint.
+-- The order of the checks matters: pet wording can also contain an element, and
+-- 'elemental weapon skills' has to be caught before plain 'weapon skills'.
+-- @param text string chat line without colour codes
+-- @return table|nil {level = 1|3|5, raw, kind, weapon, element, magic, job, key}
 local function parse_hint(text)
     local level, what = text:lower():match('the fiend appears%s*(%a*)%s*vulnerable to ([^!]+)')
     if not what then return end
@@ -288,6 +350,8 @@ local function parse_hint(text)
     return h
 end
 
+--- Store an Abyssea hint. There is one trigger per colour, so the newest hint replaces the old one.
+-- @param h table from parse_hint
 local function aby_hint(h)
     local r = aby_rec(CUR)
     if not r then track(); r = aby_rec(CUR) end
@@ -302,12 +366,19 @@ local function aby_hint(h)
     end
     r.hint[color] = val
 end
+--- Store a Voidwatch hint, strongest first. Several can be active; repeats are ignored.
+-- @param h table from parse_hint
 local function vw_hint(h)
     for _, o in ipairs(VW.hints) do if o.key == h.key and o.level == h.level then return end end
     table.insert(VW.hints, h)
     table.sort(VW.hints, function(a, b) if a.level ~= b.level then return a.level > b.level end return a.key < b.key end)
 end
-local function fits(h, a)       -- could action a be what hint h was about?
+--- Could action a be the trigger that hint h describes?
+-- Pet hints match any pet action, because the owner's pet type is not known here.
+-- @param h table from parse_hint
+-- @param a table an entry of LAST
+-- @return boolean|nil
+local function fits(h, a)
     if a.kind == 'ws' then return h.kind == 'ws' and WS_WEAPON[a.name] == h.weapon end
     if a.kind == 'ja' then return h.kind == 'ja' and JA_JOB[a.name] == h.job end
     if a.kind == 'pet' then return h.kind == 'pact' or h.kind == 'auto' or h.kind == 'jug' end
@@ -315,15 +386,20 @@ local function fits(h, a)       -- could action a be what hint h was about?
     return h.kind == 'magic' and s and (not h.element or h.element == s[1]) and (not h.magic or h.magic == s[2])
 end
 
+--- Forget the Voidwatch fight: hints, hits and tries.
 local function reset_vw() VW = {hints = {}, landed = {}, tried = {}} end
-local function on_proc(who, strong)
+--- Record a proc and work out which action caused it.
+-- The chat line only names the player, so the trigger is taken to be that player's last action,
+-- as long as it was less than 6 seconds ago.
+-- @param who string name from the chat line
+local function on_proc(who)
     if last_proc.at and os.clock() - last_proc.at < 2 and last_proc.who == who then return end     -- the line shows up twice
     local a = LAST[who]
     if a and os.clock() - a.at > 6 then a = nil end
     last_proc.at, last_proc.who, last_proc.act = os.clock(), who, a
     local label = a and a.name or '?'
     if MODE == 'voidwatch' then
-        table.insert(VW.landed, 1, {label, who, strong}); VW.landed[8] = nil
+        table.insert(VW.landed, 1, {label, who}); VW.landed[8] = nil
         VW.tried = {}           -- a hit weakness is swapped for a new random one
         for k, h in ipairs(VW.hints) do if a and fits(h, a) then table.remove(VW.hints, k); break end end
     elseif MODE == 'dynamis' then
@@ -336,7 +412,10 @@ local function on_proc(who, strong)
         if last_proc.rec and c then last_proc.rec.done[c] = {label, who}; last_proc.color = c else last_proc.color = nil end
     end
 end
-local function proc_effect(color)       -- the second line says what the proc did, so the colour is certain
+--- Correct the Abyssea proc colour from the follow-up message.
+-- That message says what the proc did to the monster, so it is more certain than the last action.
+-- @param color string red, blue or yellow
+local function proc_effect(color)
     if MODE ~= 'abyssea' or not last_proc.at or os.clock() - last_proc.at > 4 or not last_proc.rec then return end
     if last_proc.color == color then return end
     if last_proc.color then last_proc.rec.done[last_proc.color] = nil end
@@ -345,10 +424,11 @@ local function proc_effect(color)       -- the second line says what the proc di
 end
 
 windower.register_event('incoming text', function(original, _modified, mode)
-    if not ready or mode <= 15 or not original:find('fiend', 1, true) then return end      -- 1-15 = things players typed
+    if not ready or mode <= LAST_PLAYER_CHAT_MODE or not original:find('fiend', 1, true) then return end
+    -- Remove the game's two byte colour codes before matching.
     local text = original:gsub('[\30\31\127].', '')
     if text:find('fiend materializes from the planar rift', 1, true) then
-        vw_until = os.time() + 1800; reset_vw(); changed_mode()
+        vw_until = os.time() + VW_FIGHT_SECONDS; reset_vw(); changed_mode()
         return
     end
     if not MODE then return end
@@ -360,7 +440,7 @@ windower.register_event('incoming text', function(original, _modified, mode)
         local who, verb = text:match("(%a+)'s attack (%a+) the fiend!")
         if not who then return end
         if verb ~= 'staggers' and verb ~= 'devastates' then return end
-        on_proc(who, verb == 'devastates')
+        on_proc(who)
     elseif text:find('frozen in its tracks', 1, true) then proc_effect('red')
     elseif text:find('unable to use special attacks', 1, true) then proc_effect('blue')
     elseif text:find('unable to cast', 1, true) then proc_effect('yellow')
@@ -369,25 +449,30 @@ windower.register_event('incoming text', function(original, _modified, mode)
 end)
 
 -- misses, full resists and "no effect" cannot proc, so they do not count as a try
+-- Ids are from Windower's res/action_messages.lua.
 local FAIL = {[75] = 1, [85] = 1, [156] = 1, [158] = 1, [188] = 1, [189] = 1, [248] = 1, [283] = 1, [284] = 1, [323] = 1, [324] = 1, [355] = 1, [423] = 1,
     [653] = 1, [654] = 1, [655] = 1, [656] = 1, [658] = 1, [659] = 1}
 
+-- Action categories used: 3 weapon skill, 4 spell, 6/14/15 job ability, 13 pet move,
+-- 7 and 8 the start of a move or spell. Some job abilities arrive as category 3 and are told
+-- apart by their message.
 windower.register_event('action', function(act)
     if not ready or not MODE then return end
     local cat = act.category
     if cat < 3 or cat == 5 or cat == 9 or cat == 10 or cat == 12 then return end
     local actor = windower.ffxi.get_mob_by_id(act.actor_id)
     if not actor then return end
-    if actor.spawn_type == 16 then      -- a monster: nothing procs while it is casting or using a move
-        if cat == 7 or cat == 8 then BUSY[actor.id] = act.param ~= 28787 and os.clock() + 8 or nil else BUSY[actor.id] = nil end
+    if actor.spawn_type == SPAWN_MONSTER then      -- a monster: nothing procs while it is casting or using a move
+        -- The 8 seconds are a fallback in case the end of the move is never seen.
+        if cat == 7 or cat == 8 then BUSY[actor.id] = act.param ~= PARAM_INTERRUPTED and os.clock() + 8 or nil else BUSY[actor.id] = nil end
         return
     end
     local tg = act.targets and act.targets[1]
     local mob = tg and windower.ffxi.get_mob_by_id(tg.id)
-    if not mob or mob.spawn_type ~= 16 then return end
+    if not mob or mob.spawn_type ~= SPAWN_MONSTER then return end
     local msg = tg.actions and tg.actions[1] and tg.actions[1].message or 0
     local kind, item
-    if cat == 3 and msg ~= 110 then kind, item = 'ws', res.weapon_skills[act.param]
+    if cat == 3 and msg ~= MSG_USES_ABILITY then kind, item = 'ws', res.weapon_skills[act.param]
     elseif cat == 4 then kind, item = 'ma', res.spells[act.param]
     elseif cat == 3 or cat == 6 or cat == 14 or cat == 15 then kind, item = 'ja', res.job_abilities[act.param]
     elseif cat == 13 then kind, item = 'pet', res.job_abilities[act.param] or {en = 'Pet move'} end
@@ -411,6 +496,8 @@ end)
 -------------------------------------------------------------------------------
 -- window
 -------------------------------------------------------------------------------
+-- The window is made of Windower primitives and text objects that are created once and reused.
+-- used marks what the current draw touched; everything else gets hidden.
 local UI = {prims = {}, texts = {}, used = {}, hits = {}, visible = false, w = 820, h = 300, n = 0}
 local P = {     -- {alpha, r, g, b}
     bg  = {228, 12, 18, 34},  bar = {240, 22, 32, 58},   head = {220, 28, 40, 70}, btn = {235, 38, 56, 96}, on = {240, 66, 104, 184},
@@ -421,8 +508,15 @@ local TABS = {{'abyssea', 'Abyssea'}, {'voidwatch', 'Voidwatch'}, {'dynamis', 'D
 local WHITE, GREY, BLUE, GOLD, GREEN, RED = {230, 230, 235}, {105, 105, 120}, {170, 200, 240}, {255, 220, 120}, {140, 255, 140}, {255, 130, 130}
 local COLS = 102        -- characters that fit on one row
 
+--- Wrap text in Windower's inline colour tags.
+-- @param c table {red, green, blue}
+-- @param t string
 local function cs(c, t) return ('\\cs(%d,%d,%d)%s\\cr'):format(c[1], c[2], c[3], t) end
 
+--- Draw a rectangle, creating it on first use.
+-- @param id string unique name
+-- @param x,y,w,h number position and size in pixels
+-- @param c table {alpha, red, green, blue}
 function UI.rect(id, x, y, w, h, c)
     local n = 'procitwin_' .. id
     if not UI.prims[n] then windower.prim.create(n); UI.prims[n] = true; UI.created = true end
@@ -432,6 +526,11 @@ function UI.rect(id, x, y, w, h, c)
     windower.prim.set_visibility(n, true)
     UI.used[n] = true
 end
+--- Draw text, creating it on first use.
+-- @param id string unique name
+-- @param x,y number position in pixels
+-- @param str string may contain colour tags from cs()
+-- @param size number|nil font size, 9 if left out; only applies when the text is created
 function UI.text(id, x, y, str, size)
     local t = UI.texts[id]
     if not t then
@@ -444,42 +543,61 @@ function UI.text(id, x, y, str, size)
     t:pos(x, y); t:text(str); t:show()
     UI.used['t:' .. id] = true
 end
+--- Register a clickable area for this draw.
+-- @param x,y,w,h number position and size in pixels
+-- @param fn function called on release inside the area
 function UI.hit(x, y, w, h, fn) UI.hits[#UI.hits + 1] = {x = x, y = y, w = w, h = h, fn = fn} end
+--- Draw a labelled button.
+-- @param id string unique name
+-- @param x,y,w,h number position and size in pixels
+-- @param c table {alpha, red, green, blue}
+-- @param label string
+-- @param fn function called when it is clicked
 function UI.button(id, x, y, w, h, c, label, fn)
     UI.rect(id, x, y, w, h, c)
     UI.text(id, x + 6, y + math.floor((h - 15) / 2), label)
     UI.hit(x, y, w, h, fn)
 end
+--- Hide everything but keep the objects for the next open.
 function UI.hide_all()
     for n in pairs(UI.prims) do windower.prim.set_visibility(n, false) end
     for _, t in pairs(UI.texts) do t:hide() end
     UI.hits = {}
 end
+--- Delete every object. Must run on unload, or they stay on screen.
 function UI.destroy()
     for n in pairs(UI.prims) do windower.prim.delete(n) end
     for _, t in pairs(UI.texts) do t:destroy() end
     UI.prims, UI.texts = {}, {}
 end
 
--- rows go down the window one by one
+--- Add one row at UI.y and move UI.y down to the next.
+-- @param str string may contain colour tags from cs()
+-- @param c table|nil background colour
 function UI.line(str, c)
     UI.n = UI.n + 1
     UI.rect('r' .. UI.n, UI.x + 6, UI.y, UI.w - 12, 18, c or P.row)
     UI.text('r' .. UI.n, UI.x + 11, UI.y + 2, str)
     UI.y = UI.y + 19
 end
--- "label   a, b, c" over as many rows as needed. items = {{text, name, kind}}; tried = names already used
-local LABEL = 15
-function UI.list(label, items, tried, c)
+local LABEL = 15        -- width of the label column in characters
+--- Write "label   a, b, c" over as many rows as needed, coloured by whether each item can be used.
+-- Rows break on the plain text length, because colour tags take no room on screen.
+-- @param label string shown on the first row only
+-- @param items table array of {text to show, name in the game data, kind = 'ws'|'ma'|'ja'}
+-- @param tried table|nil set of kind .. name that were already tried
+-- @param only_mine boolean|nil leave out what the player cannot use, whatever the setting says
+-- @return boolean true if at least one item was shown
+function UI.list(label, items, tried, only_mine)
     local out, len, first, any = {}, 0, true, false
     local function flush()
         if #out == 0 then return end
-        UI.line(cs(BLUE, ('%-' .. LABEL .. 's'):format(first and label or '')) .. table.concat(out, ', '), c)
+        UI.line(cs(BLUE, ('%-' .. LABEL .. 's'):format(first and label or '')) .. table.concat(out, ', '))
         first, out, len = false, {}, 0
     end
     for _, it in ipairs(items) do
         local usable = CAN[it[3]] and CAN[it[3]][it[2]]
-        if usable or not settings.mine then
+        if usable or not (only_mine or settings.mine) then
             if len + #it[1] + 2 > COLS - LABEL then flush() end
             local old = tried and tried[it[3] .. it[2]]
             out[#out + 1] = cs(old and GREY or usable and GOLD or WHITE, it[1])
@@ -490,12 +608,19 @@ function UI.list(label, items, tried, c)
     flush()
     return any
 end
+--- Convert plain names to the {text, name, kind} items that UI.list takes.
+-- @param l table array of names
+-- @param kind string ws, ma or ja
 local function named(l, kind) local t = {}; for k, n in ipairs(l) do t[k] = {n, n, kind} end return t end
 
 render = function() if UI.visible and ready then UI.draw() end end
+--- Open the window.
+-- @param by_itself boolean true if opened automatically; only then is it closed automatically
 local function open_window(by_itself) UI.visible = true; UI.auto = by_itself; render() end
+--- Hide the window and forget how it was opened.
 local function close_window() UI.visible = false; UI.auto = nil; UI.hide_all() end
 
+--- Abyssea tab. With no claimed monster it shows what a claim right now would give.
 function UI.abyssea()
     local r = aby_rec(CUR)
     local now = info()
@@ -546,6 +671,7 @@ function UI.abyssea()
 end
 
 local LEVEL = {[5] = {'EXTREME', P.red}, [3] = {'HIGH', P.yellow}, [1] = {'NORMAL', P.head}}
+--- Voidwatch tab: active hints, or what the player can use when there are none.
 function UI.voidwatch()
     if #VW.landed > 0 then
         local l = {}
@@ -586,22 +712,21 @@ function UI.voidwatch()
         UI.line(cs(WHITE, 'No hints yet. ') .. cs(GREY, 'Any attack ability, weapon skill or spell can give one.'), P.head)
         UI.line(cs(BLUE, ('%-' .. LABEL .. 's'):format('Periapts')) .. table.concat(ki, ', '))
         UI.line(cs(WHITE, 'What you can hit with right now'), P.head)
-        local keep, any = settings.mine, false
-        settings.mine = true
-        for _, e in ipairs(VW_WS) do any = UI.list(upper(e[1]), named(e[2], 'ws'), VW.tried) or any end
-        for _, e in ipairs(VW_JA) do any = UI.list(upper(e[1]), named(e[2], 'ja'), VW.tried) or any end
+        local any = false
+        for _, e in ipairs(VW_WS) do any = UI.list(upper(e[1]), named(e[2], 'ws'), VW.tried, true) or any end
+        for _, e in ipairs(VW_JA) do any = UI.list(upper(e[1]), named(e[2], 'ja'), VW.tried, true) or any end
         for _, el in ipairs(ELEMENTS) do
             local l = {}
             for _, m in ipairs(MAGIC) do for _, n in ipairs(VW_MAGIC[el][m[1]] or {}) do l[#l + 1] = {n, n, 'ma'} end end
-            any = UI.list(upper(el), l, VW.tried) or any
+            any = UI.list(upper(el), l, VW.tried, true) or any
         end
-        settings.mine = keep
         if not any then UI.line(cs(GREY, '  nothing with this job and weapon')) end
     end
     UI.help = '6 normal, 2 high, 1 extreme. A hit one is swapped for a new one. After 5 min /fume changes them: press Clear.'
 end
 
 local DCOLOR = {[3] = {'BLUE', P.blue, 'low drop bonus'}, [4] = {'YELLOW', P.yellow, 'medium drop bonus'}, [5] = {'RED', P.red, 'high drop bonus'}}
+--- Dynamis tab: proc type of the target, time extensions and the reference tables.
 function UI.dynamis()
     local have, n = windower.ffxi.get_key_items() or {}, 0
     for _, id in pairs(have) do for _, g in ipairs(GRANULES) do if id == g then n = n + 1 end end end
@@ -637,6 +762,7 @@ function UI.dynamis()
     UI.help = 'One proc per monster. NMs and Nightmare Taurus can proc from anything. The action must target the monster.'
 end
 
+--- Redraw the whole window from the current state.
 function UI.draw()
     UI.used, UI.hits, UI.created, UI.n, UI.help = {}, {}, false, 0, ''
     refresh_can()
@@ -678,6 +804,7 @@ function UI.draw()
         UI.fresh = true; UI.destroy(); UI.draw(); UI.fresh = false
     end
 end
+--- Forget what was recorded for the open tab.
 function UI.reset()
     if settings.tab == 'voidwatch' then reset_vw()
     elseif settings.tab == 'dynamis' then DYN = {done = {}, count = 0}
@@ -687,6 +814,10 @@ end
 -------------------------------------------------------------------------------
 -- which content am I in?
 -------------------------------------------------------------------------------
+--- Work out which content the player is in.
+-- Zones are checked first. Voidwatch takes place in normal zones, so it relies on the
+-- Voidwatcher status, with the spawn message as a 30 minute fallback.
+-- @return string|nil abyssea, dynamis or voidwatch
 local function detect()
     local zone = info().zone
     if ABY_ZONE[zone] then return 'abyssea' end
@@ -698,9 +829,10 @@ local function detect()
     vw_buff = buff
     if buff or os.time() < vw_until then return 'voidwatch' end
 end
+--- Apply the result of detect(): switch tab, and open or close the window if auto is on.
 changed_mode = function()
     local new = detect()
-    DIV = (info().zone or 0) >= 294 and DYN_ZONE[info().zone] ~= nil
+    DIV = (info().zone or 0) >= DIVERGENCE_FIRST_ZONE and DYN_ZONE[info().zone] ~= nil
     if new == MODE then render_soon(); return end
     MODE = new
     LAST, BUSY, last_proc = {}, {}, {}
@@ -712,6 +844,8 @@ changed_mode = function()
     render()
 end
 
+-- Mouse types: 0 move, 1 left down, 2 left up, 4 and 5 right button, 10 wheel.
+-- Returning true keeps the event from reaching the game.
 windower.register_event('mouse', function(mtype, x, y)
     if not UI.visible then return end
     local x0, y0 = settings.win.x, settings.win.y
@@ -741,8 +875,8 @@ windower.register_event('mouse', function(mtype, x, y)
     end
 end)
 
--- several things can happen at once: redraw one time for all of them
-local redraw = false
+local redraw = false            -- a redraw is already on its way
+--- Redraw after 0.3 seconds, merging everything that happens until then.
 render_soon = function()
     if redraw or not UI.visible then return end
     redraw = true
@@ -790,6 +924,7 @@ windower.register_event('addon command', function(cmd, a, b)
     else chat('//pi [abyssea|voidwatch|dynamis|mine|reset|auto|status|show|hide|pos x y]') end
 end)
 
+--- Start once a character is logged in. Runs from both load and login.
 local function startup()
     if ready or not windower.ffxi.get_player() or not info().logged_in then return end
     if not UI[settings.tab] or not TAB_CMD[settings.tab] then settings.tab = 'abyssea' end
