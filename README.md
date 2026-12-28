@@ -4,7 +4,7 @@ A Windower 4 addon for Final Fantasy XI that shows what can proc right now in Ab
 
 It is read-only: it never sends packets, commands or chat to other players.
 
-> Version 1.0.0 has been tested in a simulator, not yet in the live game.
+This has been fully tested in abyssea and is in progress for verification in voidwatch and old dynamis.
 
 ## Install
 
